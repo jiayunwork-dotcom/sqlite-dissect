@@ -84,9 +84,13 @@ Note:  In some places, like with unallocated data on the page, it was decided to
        to prevent the memory used by this program becoming bloated with unneeded data.
 
 Assumptions:
-1.) OverflowPage: All overflow pages are replaced in a chain on modification.  This assumes that whenever a cell is
-                  modified, that even if the content of the overflow portion does not change, the whole cell including
-                  overflow need to be replaced due to the way the cells are stored in SQLite.
+1.) OverflowPage:  Overflow chains are assembled per queried version from the
+                  page content visible in that version.  The pages of a chain
+                  may originate from different commits when only part of a
+                  chain (or only the overflow pages of a long field) was
+                  rewritten; each page is routed through the version page
+                  version index so the correct frame or main database page is
+                  read.
 
 """
 
@@ -235,28 +239,29 @@ class OverflowPage(Page):
 
             """
 
-            Here we make the assumption that all overflow pages have to be replaced when any overflow page in a chain
-            is updated.  In other words, when a overflow chain is changed in a version, all overflow pages in that chain
-            belong to that version.  This is due to the face that all overflow pages in a chain pertain to a cell that
-            was modified and therefore all overflow pages belonging to that record need to be reinserted even if the
-            same as before.
-
-            Here we check the version of the overflow page that this one points to.  If the versions of the two pages
-            are different we throw an exception.
-
-            Since overflow pages are in a chain, this check is done on each creation of the next overflow page for the
-            following overflow page if it exists.
+            Overflow chains are assembled from the pages visible in the version
+            being parsed.  A page number is always read through the version
+            interface, which routes it to the main database or to the exact
+            WAL frame (commit) that last wrote that page number as of this
+            version.  Therefore the pages of one chain may originate from
+            different commits (for example when a commit rewrites only part of
+            a long field's overflow chain while the leaf page and the other
+            chain pages remain at older sources).  Such mixed-source chains are
+            valid for review and every page contributes the content visible at
+            the queried version, so the source versions of consecutive chain
+            pages are no longer required to match.
 
             """
 
             next_overflow_page_version = self._version_interface.get_page_version(self.next_overflow_page_number)
             if self.page_version_number != next_overflow_page_version:
-                log_message = "The version of the current overflow page: {} on version: {} on page: {} has points to " \
-                              "a next overflow page version: {} for page: {} that has a different version."
-                log_message = log_message.format(self.page_version_number, self.version_number, self.number,
-                                                 next_overflow_page_version, self.next_overflow_page_number)
-                self._logger.error(log_message)
-                raise PageParsingError(log_message)
+                log_message = "Overflow chain for version: {} on page: {} spans source versions: current overflow " \
+                              "page: {} originated from version: {} and next overflow page: {} originated from " \
+                              "version: {}.  Each chain page is read from the content visible in the queried version."
+                log_message = log_message.format(self.version_number, self.number, self.number,
+                                                 self.page_version_number, self.next_overflow_page_number,
+                                                 next_overflow_page_version)
+                self._logger.debug(log_message)
 
     def stringify(self, padding=""):
         string = "\n" \
@@ -1096,11 +1101,10 @@ class TableLeafCell(BTreeCell):
             page within it, and so on.  However, this lead to recursion depth problems with larger cell content.
             It was changed to be a dictionary of pages here instead.
 
-            Note:  Although overflow pages have to be replaced when any overflow page in a chain is updated, the
-                   overflow here may not be updated due to a different cell in this page being updated.  Therefore,
-                   we allow the first overflow page to be in a earlier version.  However, the overflow pages still
-                   check that all overflow versions in respect to the first overflow page and beyond in the linked
-                   list are all equal.
+            Note:  The overflow pages of a chain are read through the version interface and each page may originate
+                   from a different commit when a chain spans commits or only part of a chain was rewritten.  The
+                   chain links are followed using the next overflow page pointers in the visible page images and no
+                   longer require all of the chain pages to share the same source version.
 
             """
 
@@ -1313,11 +1317,10 @@ class IndexInteriorCell(BTreeCell):
             page within it, and so on.  However, this lead to recursion depth problems with larger cell content.
             It was changed to be a dictionary of pages here instead.
 
-            Note:  Although overflow pages have to be replaced when any overflow page in a chain is updated, the
-                   overflow here may not be updated due to a different cell in this page being updated.  Therefore,
-                   we allow the first overflow page to be in a earlier version.  However, the overflow pages still
-                   check that all overflow versions in respect to the first overflow page and beyond in the linked
-                   list are all equal.
+            Note:  The overflow pages of a chain are read through the version interface and each page may originate
+                   from a different commit when a chain spans commits or only part of a chain was rewritten.  The
+                   chain links are followed using the next overflow page pointers in the visible page images and no
+                   longer require all of the chain pages to share the same source version.
 
             """
 
@@ -1555,11 +1558,10 @@ class IndexLeafCell(BTreeCell):
             page within it, and so on.  However, this lead to recursion depth problems with larger cell content.
             It was changed to be a dictionary of pages here instead.
 
-            Note:  Although overflow pages have to be replaced when any overflow page in a chain is updated, the
-                   overflow here may not be updated due to a different cell in this page being updated.  Therefore,
-                   we allow the first overflow page to be in a earlier version.  However, the overflow pages still
-                   check that all overflow versions in respect to the first overflow page and beyond in the linked
-                   list are all equal.
+            Note:  The overflow pages of a chain are read through the version interface and each page may originate
+                   from a different commit when a chain spans commits or only part of a chain was rewritten.  The
+                   chain links are followed using the next overflow page pointers in the visible page images and no
+                   longer require all of the chain pages to share the same source version.
 
             """
 

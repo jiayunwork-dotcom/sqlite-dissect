@@ -234,8 +234,30 @@ SQLite Dissect when built.
 
 - api_usage.py
 - example.py
+- review_mode_usage.py
+- overflow_review_usage.py
 - setup.py
 - sqlite_dissect.py
+
+<br>
+
+### review_mode_usage.py
+
+This script shows the review mode API usage against the repository fixture
+`sqlite_dissect/tests/test_files/version_history_test.sqlite`: creating a version history with excluded WAL frame
+indices, inspecting the review scope and per-table gaps, selecting verified rows (with `UnverifiedTableError` for
+gaps), iterating snapshot/delta/gap commits, and exporting the data and coverage CSV files.
+
+<br>
+
+### overflow_review_usage.py
+
+This script demonstrates aligning a row's complete content (including long BLOB/TEXT values on overflow pages)
+with the review version history. It uses the repository fixture for the standard review entry point and generates a
+self-contained cross-commit overflow-chain fixture that reproduces an overflow-only rewrite where the leaf cell is
+unchanged. It shows full-value `select_all_from_table` across mixed-source chains, payload-based `Updated` rows from
+`get_version_history_iterator`, CSV/coverage export consistency, and the `UnverifiedTableError` gap path when a
+chain uses an excluded frame.
 
 <br>
 

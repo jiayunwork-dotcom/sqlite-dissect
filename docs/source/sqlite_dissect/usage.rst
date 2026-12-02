@@ -202,3 +202,58 @@ For example:
 
     export SQLD_DIRECTORY=/path/to/output
     export SQLD_EXPORT_TYPE="[text, sqlite, case]"
+
+Review Mode and Overflow Chain Alignment
+++++++++++++++++++++++++++++++++++++++++
+
+The version history API can be created in review mode by passing a collection of WAL frame indices to exclude
+(where the first frame in the WAL is index ``0``).  Passing an empty collection (for example ``excluded_frames=[]``)
+enables review mode with no frames excluded; passing ``None`` (the default) keeps the standard behavior unchanged.
+
+.. code-block:: python
+
+    import sqlite_dissect.interface as sqlite_interface
+
+    database = sqlite_interface.create_database("/path/to/version_history_test.sqlite")
+    wal = sqlite_interface.create_write_ahead_log("/path/to/version_history_test.sqlite-wal")
+    history = sqlite_interface.create_version_history(database, wal, excluded_frames={0})
+
+In review mode only the base database version and the committed versions are in scope, and only ordinary rowid
+tables that exist in the main database with an unchanged structure and root page number across the in-scope
+versions can be queried or iterated.  A table has a gap in a version when any b-tree page or row overflow page it
+relies on in that version originated from an excluded frame.  Point queries for a gapped table raise
+``UnverifiedTableError``; the iterator emits a ``gap`` commit with no rows and the next usable version is a
+``snapshot``.
+
+``select_all_from_table(name, history.versions[n])`` reconstructs the complete column values of version ``n``.
+Every page of an overflow chain is read through the version being queried, so a chain whose pages originate from
+different commits is assembled from the content visible at version ``n`` rather than requiring all chain pages to
+share one source version.
+
+The review iterator (``get_version_history_iterator(name, history)``) compares adjacent usable versions by row id
+on the complete record payload bytes, including all overflow content:
+
+* When the same row id's complete payload bytes change, the new row is placed exactly once in
+  ``commit.updated_cells``; it is never reported as both a deletion and an addition.
+* Relocating a row to another leaf page, rewriting identical bytes, or a change that nets back to the same payload
+  is not an update.
+* Rows whose overflow chain page numbers and per-page source versions are unchanged reuse the prior payload
+  digest without re-reading the overflow payloads.  The iterator keeps only the adjacent usable version's
+  lightweight row manifests and hashes plus the cells emitted in the current commit.
+
+The existing CSV exporter writes the iterator results directly:
+
+.. code-block:: python
+
+    sqlite_interface.export_table_or_index_version_history_to_csv(
+        "export-prefix", "/path/to/output", history, "table_name")
+
+The data CSV contains ``Snapshot``/``Added``/``Updated``/``Deleted`` rows consistent with the iterator, and in
+review mode a ``<prefix>-<table>.coverage.csv`` file lists every in-scope version with its original version number
+and evidence status (``snapshot``, ``delta`` or ``gap``).
+
+Runnable examples with the repository fixture are provided at the repository root as ``review_mode_usage.py``
+(review scope, gaps, iteration and coverage export) and ``overflow_review_usage.py`` (a generated cross-commit
+overflow chain and overflow-only rewrite demonstrating payload-aligned updates, CSV consistency and gap handling).
+The behavior is covered by ``sqlite_dissect/tests/review_mode_test.py`` and
+``sqlite_dissect/tests/overflow_alignment_test.py``.

@@ -325,19 +325,23 @@ def export_table_or_index_version_history_to_csv(csv_file_name, export_directory
     version_history_parser = VersionHistoryParser(version_history, master_schema_entry, None, None,
                                                   signature, carve_freelist_pages)
 
-    commits = []
+    # Write each commit as it is produced and keep only the coverage status rows so exporting a long history does
+    # not retain every version's full rows in memory.  The coverage list keeps the original version numbers and
+    # evidence statuses produced by the iterator.
+    coverage_status_rows = []
     for commit in version_history_parser:
-        commits.append(commit)
         commit_csv_exporter.write_commit(master_schema_entry, commit)
+        if review_context is not None:
+            coverage_status_rows.append((commit.version_number, commit.evidence_status))
 
     # In review mode also write the coverage csv file listing the evidence status of every in-scope version
     if review_context is not None:
         _write_review_coverage_csv(commit_csv_exporter, csv_prefix_file_name, export_directory,
-                                   table_or_index_name, commits)
+                                   table_or_index_name, coverage_status_rows)
 
 
 def _write_review_coverage_csv(commit_csv_exporter, csv_prefix_file_name, export_directory, table_or_index_name,
-                               commits):
+                               coverage_status_rows):
 
     """
 
@@ -349,7 +353,8 @@ def _write_review_coverage_csv(commit_csv_exporter, csv_prefix_file_name, export
     :param csv_prefix_file_name: The csv file name prefix.
     :param export_directory: The directory the csv files are exported to.
     :param table_or_index_name: The name of the table or index exported.
-    :param commits: The commits produced by the version history iterator.
+    :param coverage_status_rows: An iterable of (version_number, evidence_status) tuples matching the commits
+                                 produced by the version history iterator.
 
     """
 
@@ -365,8 +370,8 @@ def _write_review_coverage_csv(commit_csv_exporter, csv_prefix_file_name, export
     with open(coverage_csv_file_name, "w", newline='') as coverage_csv_file_handle:
         coverage_csv_writer = writer(coverage_csv_file_handle, delimiter=',', quotechar="\"", quoting=QUOTE_ALL)
         coverage_csv_writer.writerow(["version_number", "evidence_status"])
-        for commit in commits:
-            coverage_csv_writer.writerow([commit.version_number, commit.evidence_status])
+        for version_number, evidence_status in coverage_status_rows:
+            coverage_csv_writer.writerow([version_number, evidence_status])
 
 
 def export_version_history_to_csv(csv_file_name, export_directory, version_history,

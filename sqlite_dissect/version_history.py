@@ -12,8 +12,10 @@ from sqlite_dissect.exception import VersionParsingError
 from sqlite_dissect.exception import WalCommitRecordParsingError
 from sqlite_dissect.exception import WalFrameParsingError
 from sqlite_dissect.file.database.page import BTreePage
+from sqlite_dissect.file.database.page import TableLeafCell
 from sqlite_dissect.file.database.utilities import aggregate_leaf_cells
 from sqlite_dissect.file.database.utilities import get_pages_from_b_tree_page
+from sqlite_dissect.file.database.utilities import scan_table_leaf_rows
 from sqlite_dissect.file.schema.master import OrdinaryTableRow
 from sqlite_dissect.file.schema.master import VirtualTableRow
 from sqlite_dissect.file.wal.commit_record import WriteAheadLogCommitRecord
@@ -1033,13 +1035,23 @@ class VersionHistoryParser(VersionParser):
                    originated from an excluded frame.  The commit holds no rows and no comparison is made across
                    the gap.
 
+        Delta comparison is aligned by row id on the complete record payload bytes (the full record including
+        overflow chains, even when a chain spans commits).  A changed payload produces exactly one updated cell
+        holding the new row and is never split into a delete plus an add; a page relocation, a rewrite of
+        identical bytes, or a change that nets back to the same payload is not an update.  Rows whose overflow
+        chain page numbers and page source versions are unchanged reuse their prior payload digest without
+        re-reading the overflow payloads.  The iterator retains only the adjacent usable version's lightweight
+        row manifests and hashes plus the cells emitted in the current commit.
+
         A new iterator is created every time the version history parser is iterated so re-iterating the parser or
         iterating multiple iterators of the same parser in an interleaved fashion produces the same results.
+        Iterators belonging to different version histories (different excluded frame sets) are independent and
+        their results depend only on their own history and version.
 
         """
 
-        def __init__(self, name, versions, page_type, in_scope_version_numbers, root_page_number_version_index,
-                     gap_version_numbers):
+        def __init__(self, name, versions, page_type, in_scope_version_numbers,
+                     root_page_number_version_index, gap_version_numbers):
             self._name = name
             self._versions = versions
             self._page_type = page_type
@@ -1047,8 +1059,12 @@ class VersionHistoryParser(VersionParser):
             self._root_page_number_version_index = root_page_number_version_index
             self._gap_version_numbers = gap_version_numbers
 
-            # Initialize the current cells
-            self._current_cells = {}
+            # The manifest and complete record payload digests of the previous adjacent usable version.  These hold
+            # only lightweight chain descriptors and hashes; full cells are materialized only for the rows emitted
+            # in a commit so the iterator keeps at most the adjacent versions' row content in flight.
+            self._previous_version_number = None
+            self._previous_rows_by_row_id = {}
+            self._previous_payload_md5_by_row_id = {}
 
             # Initialize the current b-tree page numbers
             self._current_b_tree_page_numbers = []
@@ -1063,6 +1079,32 @@ class VersionHistoryParser(VersionParser):
 
         def __next__(self):
             return self.next()
+
+        @staticmethod
+        def _materialize_row(version, light_row, leaf_page_cache=None):
+
+            """
+
+            Materialize the full TableLeafCell (including its complete overflow chain and record columns) for a
+            lightweight manifest row in the given version.  The leaf page bytes are cached per scan so multiple
+            rows on the same leaf page share one read.
+
+            """
+
+            leaf_page_number = light_row.leaf_page_number
+
+            if leaf_page_cache is not None and leaf_page_number in leaf_page_cache:
+                page = leaf_page_cache[leaf_page_number]
+            else:
+                page = version.get_page_data(leaf_page_number)
+                if leaf_page_cache is not None:
+                    leaf_page_cache[leaf_page_number] = page
+
+            page_version_number = version.page_version_index[leaf_page_number]
+            file_offset = version.get_page_offset(leaf_page_number) + light_row.cell_offset
+
+            return TableLeafCell(version, page_version_number, file_offset, leaf_page_number, page,
+                                 light_row.cell_index, light_row.cell_offset)
 
         def next(self):
 
@@ -1088,7 +1130,9 @@ class VersionHistoryParser(VersionParser):
 
             if version_number in self._gap_version_numbers:
                 commit.evidence_status = EVIDENCE_STATUS.GAP
-                self._current_cells = {}
+                self._previous_version_number = None
+                self._previous_rows_by_row_id = {}
+                self._previous_payload_md5_by_row_id = {}
                 self._current_b_tree_page_numbers = []
                 self._snapshot_required = True
                 return commit
@@ -1100,102 +1144,139 @@ class VersionHistoryParser(VersionParser):
                 getLogger(LOGGER_NAME).error(log_message)
                 raise VersionParsingError(log_message)
 
-            # Get the root page and b-tree page numbers for this version
-            root_page = version.get_b_tree_root_page(root_page_number)
-            b_tree_pages = get_pages_from_b_tree_page(root_page)
-            self._current_b_tree_page_numbers = [b_tree_page.number for b_tree_page in b_tree_pages]
+            """
+
+            Build the lightweight row manifest for this version.  The manifest records each row id with the leaf
+            cell location, the digest of the in-page record prefix, and the ordered overflow chain page numbers
+            with the source version each page is visible from.  Overflow payload bytes are not read here.
+
+            """
+
+            light_rows, b_tree_page_numbers = scan_table_leaf_rows(version, root_page_number)
+            current_rows_by_row_id = {light_row.row_id: light_row for light_row in light_rows}
 
             # Update the b-tree page numbers in the commit record
-            commit.b_tree_page_numbers = self._current_b_tree_page_numbers
+            self._current_b_tree_page_numbers = b_tree_page_numbers
+            commit.b_tree_page_numbers = b_tree_page_numbers
 
-            updated_b_tree_page_numbers = [page_number for page_number in self._current_b_tree_page_numbers
+            updated_b_tree_page_numbers = [page_number for page_number in b_tree_page_numbers
                                            if page_number in version.updated_b_tree_page_numbers]
 
             # Set the updated b-tree page numbers in the commit object
             commit.updated_b_tree_page_numbers = updated_b_tree_page_numbers
 
-            # Aggregate the cells together (see the note in VersionParserIterator on the total and cells returned)
-            total, cells = aggregate_leaf_cells(root_page)
-
-            if total != len(cells):
-                log_message = "The total aggregated leaf cells: {} does not match the length of the cells parsed: " \
-                              "{} for version: {} of page type: {} in review mode over b-tree page numbers: {} " \
-                              "with updated b-tree pages: {}."
-                log_message = log_message.format(total, len(cells), version_number, self._page_type,
-                                                 self._current_b_tree_page_numbers, updated_b_tree_page_numbers)
-                getLogger(LOGGER_NAME).error(log_message)
-                raise VersionParsingError(log_message)
+            # Leaf page bytes are shared by the rows materialized from the same leaf page during this version
+            leaf_page_cache = {}
 
             if self._snapshot_required:
 
                 """
 
                 The first usable version and the first usable version after a gap are snapshots and hold the full
-                contents of the table in the added cells.
+                contents of the table in the added cells.  Every row is materialized with its complete record
+                payload (including any overflow chain).
 
                 """
 
                 commit.evidence_status = EVIDENCE_STATUS.SNAPSHOT
-                commit.added_cells = dict.copy(cells)
+
+                added_cells = {}
+                payload_md5_by_row_id = {}
+
+                for row_id in sorted(current_rows_by_row_id):
+                    light_row = current_rows_by_row_id[row_id]
+                    cell = self._materialize_row(version, light_row, leaf_page_cache)
+                    added_cells[cell.md5_hex_digest] = cell
+                    payload_md5_by_row_id[row_id] = cell.payload.md5_hex_digest
+
+                commit.added_cells = added_cells
+
+                self._previous_version_number = version_number
+                self._previous_rows_by_row_id = current_rows_by_row_id
+                self._previous_payload_md5_by_row_id = payload_md5_by_row_id
                 self._snapshot_required = False
 
-            else:
+                return commit
 
-                """
+            """
 
-                Adjacent usable versions are compared against each other and the differences are recorded.  A
-                commit is produced even when no changes were found between the two versions.
+            Adjacent usable versions are compared by row id using the complete record payload bytes (the record
+            content including every overflow page) rather than the md5 of the on-page cell bytes.  This keeps an
+            overflow-only rewrite (where the leaf cell and its md5 are unchanged but the long field content on
+            overflow pages changed) aligned as an update.  A row is reported as updated at most once with the new
+            cell and is never also recorded as deleted and added.
 
-                """
+            When a row's manifest descriptor is unchanged (the in-page record prefix digest and every overflow
+            chain page number with its source version are the same), the complete payload is assembled from the
+            same immutable page artifacts and is therefore identical; the previously computed payload digest is
+            reused and the overflow page payloads are not re-read for the comparison.  A changed descriptor is
+            materialized so the complete payload bytes can be compared directly; a descriptor change that yields
+            the same payload (a page rewrite of identical bytes or a relocated chain with the same content) is
+            not an update.
 
-                commit.evidence_status = EVIDENCE_STATUS.DELTA
+            """
 
-                # Copy the newly found cells to a new dictionary
-                added_cells = dict.copy(cells)
+            commit.evidence_status = EVIDENCE_STATUS.DELTA
 
-                # Initialize the deleted cells
-                deleted_cells = {}
+            added_cells = {}
+            updated_cells = {}
+            deleted_cells = {}
+            payload_md5_by_row_id = {}
 
-                # Iterate through the current cells
-                for current_cell_md5, current_cell in self._current_cells.items():
+            for row_id, light_row in current_rows_by_row_id.items():
 
-                    # Remove the cell from the added cells if it was already pre-existing
-                    if current_cell_md5 in added_cells:
-                        del added_cells[current_cell_md5]
+                previous_light_row = self._previous_rows_by_row_id.get(row_id)
 
-                    # The cell was in the previously current cells but now deleted
-                    else:
-                        deleted_cells[current_cell_md5] = current_cell
+                if previous_light_row is None:
 
-                # Organize a added cells dictionary keyed off of row id
-                added_cells_by_row_id = {added_cell.row_id: added_cell for added_cell in added_cells.values()}
+                    # The row id did not exist in the previous usable version: it is added with its full new row.
+                    cell = self._materialize_row(version, light_row, leaf_page_cache)
+                    added_cells[cell.md5_hex_digest] = cell
+                    payload_md5_by_row_id[row_id] = cell.payload.md5_hex_digest
+                    continue
 
-                # Get the row ids of the cells that were updated by checking against the deleted cells
-                updated_cell_row_ids = [deleted_cell.row_id for deleted_cell in deleted_cells.values()
-                                        if deleted_cell.row_id in added_cells_by_row_id]
+                if light_row.descriptor == previous_light_row.descriptor:
 
-                # Get the cells that might possibly have been updated by comparing the row ids
-                updated_cells = {updated_cell.md5_hex_digest: updated_cell
-                                 for updated_cell in added_cells.values()
-                                 if updated_cell.row_id in updated_cell_row_ids}
+                    # Proven identical complete payload from unchanged chain topology and page sources.  Do not
+                    # re-read the overflow payloads for this row; carry the prior complete payload digest forward.
+                    payload_md5_by_row_id[row_id] = self._previous_payload_md5_by_row_id[row_id]
+                    continue
 
-                # Update the deleted cells to remove any possibly updated cells just determined
-                deleted_cells = {deleted_cell.md5_hex_digest: deleted_cell
-                                 for deleted_cell in deleted_cells.values()
-                                 if deleted_cell.row_id not in updated_cell_row_ids}
+                # The payload sources changed: materialize the new row to reconstruct the complete record payload
+                # (including cross-commit overflow chains) and obtain the cell emitted in the commit.
+                cell = self._materialize_row(version, light_row, leaf_page_cache)
+                current_payload_md5 = cell.payload.md5_hex_digest
+                payload_md5_by_row_id[row_id] = current_payload_md5
 
-                # Before we can set the added cells, we need to remove the updated cells detected above
-                added_cells = {added_cell.md5_hex_digest: added_cell
-                               for added_cell in added_cells.values()
-                               if added_cell.md5_hex_digest not in updated_cells}
+                if current_payload_md5 != self._previous_payload_md5_by_row_id.get(row_id):
 
-                # Set the added, updated, and deleted cells
-                commit.added_cells = added_cells
-                commit.updated_cells = updated_cells
-                commit.deleted_cells = deleted_cells
+                    # Same row id whose complete record payload bytes changed: place the new row once in updated
+                    # cells.  It is excluded from added and deleted below by construction.
+                    updated_cells[cell.md5_hex_digest] = cell
 
-            # Set the current cells to this versions cells for future version iterations to compare against
-            self._current_cells = cells
+            # Row ids present in the previous usable version but absent in this one are deleted.  Materialize the
+            # old row through the previous version so the deleted cell carries the previous version metadata and
+            # its complete column values.
+            previous_version = self._versions[self._previous_version_number]
+            previous_leaf_page_cache = {}
+
+            for row_id, previous_light_row in self._previous_rows_by_row_id.items():
+
+                if row_id not in current_rows_by_row_id:
+                    cell = self._materialize_row(previous_version, previous_light_row,
+                                                 previous_leaf_page_cache)
+                    deleted_cells[cell.md5_hex_digest] = cell
+
+            # Set the added, updated, and deleted cells
+            commit.added_cells = added_cells
+            commit.updated_cells = updated_cells
+            commit.deleted_cells = deleted_cells
+
+            # The manifests and payload digests of this version become the adjacent previous state for the next
+            # usable version comparison.  The full cells emitted in the commit are not retained by the iterator.
+            self._previous_version_number = version_number
+            self._previous_rows_by_row_id = current_rows_by_row_id
+            self._previous_payload_md5_by_row_id = payload_md5_by_row_id
 
             # Return the commit object
             return commit
