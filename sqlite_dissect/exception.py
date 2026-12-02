@@ -26,6 +26,7 @@ CellCarvingError(CarvingError)
 InvalidVarIntError(CarvingError)
 OutputError(SqliteError)
 ExportError(SqliteError)
+UnverifiedTableError(SqliteError)
 
 """
 
@@ -107,4 +108,18 @@ class OutputError(SqliteError):
 
 
 class ExportError(SqliteError):
+    pass
+
+
+class UnverifiedTableError(SqliteError):
+
+    """
+
+    This exception is raised when a table is requested for a version in which the table could not be fully
+    verified.  This occurs in review mode (where frames of the write ahead log have been excluded from being
+    relied upon) and one or more of the b-tree or overflow pages the table relies on for the requested version
+    originated from an excluded frame.
+
+    """
+
     pass

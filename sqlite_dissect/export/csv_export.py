@@ -3,8 +3,8 @@ from re import sub
 from csv import QUOTE_ALL, writer
 from logging import DEBUG, getLogger
 from os.path import basename, normpath, sep
-from sqlite_dissect.constants import (ILLEGAL_XML_CHARACTER_PATTERN, LOGGER_NAME, MASTER_SCHEMA_ROW_TYPE, PAGE_TYPE,
-    UTF_8, UTF_16BE, UTF_16LE)
+from sqlite_dissect.constants import (EVIDENCE_STATUS, ILLEGAL_XML_CHARACTER_PATTERN, LOGGER_NAME,
+                                      MASTER_SCHEMA_ROW_TYPE, PAGE_TYPE, UTF_8, UTF_16BE, UTF_16LE)
 from sqlite_dissect.exception import ExportError
 from sqlite_dissect.file.database.utilities import aggregate_leaf_cells
 
@@ -468,6 +468,15 @@ class CommitCsvExporter(object):
 
         logger = getLogger(LOGGER_NAME)
 
+        """
+
+        Rows belonging to a snapshot commit (produced in review mode) hold the full contents of the table and are
+        written with an operation of "Snapshot" rather than "Added".
+
+        """
+
+        added_operation = "Snapshot" if commit.evidence_status == EVIDENCE_STATUS.SNAPSHOT else "Added"
+
         mode = "a"
         csv_file_name = self._csv_file_names[commit.name] if commit.name in self._csv_file_names else None
         write_headers = False
@@ -519,7 +528,7 @@ class CommitCsvExporter(object):
                 csv_writer.writerow(column_headers)
 
                 CommitCsvExporter._write_cells(csv_writer, commit.file_type, commit.database_text_encoding,
-                                               commit.page_type, commit.added_cells.values(), "Added")
+                                               commit.page_type, commit.added_cells.values(), added_operation)
                 CommitCsvExporter._write_cells(csv_writer, commit.file_type, commit.database_text_encoding,
                                                commit.page_type, commit.updated_cells.values(), "Updated")
                 CommitCsvExporter._write_cells(csv_writer, commit.file_type, commit.database_text_encoding,
@@ -541,7 +550,7 @@ class CommitCsvExporter(object):
                 # Sort the added, updated, and deleted cells by the row id
                 sorted_added_cells = sorted(commit.added_cells.values(), key=lambda b_tree_cell: b_tree_cell.row_id)
                 CommitCsvExporter._write_cells(csv_writer, commit.file_type, commit.database_text_encoding,
-                                               commit.page_type, sorted_added_cells, "Added")
+                                               commit.page_type, sorted_added_cells, added_operation)
                 sorted_updated_cells = sorted(commit.updated_cells.values(), key=lambda b_tree_cell: b_tree_cell.row_id)
                 CommitCsvExporter._write_cells(csv_writer, commit.file_type, commit.database_text_encoding,
                                                commit.page_type, sorted_updated_cells, "Updated")

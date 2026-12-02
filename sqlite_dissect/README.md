@@ -85,7 +85,7 @@ This script acts as a simplified interface for common operations for the sqlite 
 This script holds the following object(s):
 - create_database(file_identifier, store_in_memory=False, strict_format_checking=True)
 - create_write_ahead_log(file_name, file_object=None)
-- create_version_history(database, write_ahead_log=None)
+- create_version_history(database, write_ahead_log=None, *, excluded_frames=None)
 - get_table_names(database)
 - get_index_names(database)
 - select_all_from_table(table_name, version)
@@ -169,7 +169,8 @@ throughout all of the commit records in the write ahead log.
 
 This script holds the following object(s):
 - VersionHistory(object)
-- VersionHistoryParser(VersionParser) (with VersionHistoryParserIterator(object) as an inner class)
+- VersionHistoryReview(object)
+- VersionHistoryParser(VersionParser) (with VersionHistoryParserIterator(object) and ReviewVersionParserIterator(object) as inner classes)
 - Commit(object)
 <br><br>
 

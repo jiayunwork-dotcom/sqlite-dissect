@@ -248,6 +248,20 @@ COMMIT_RECORD_BASE_VERSION_NUMBER = BASE_VERSION_NUMBER + 1
 
 """
 
+The evidence status of a commit produced while iterating a version history in review mode (where frames of the
+write ahead log have been excluded from being relied upon).  A SNAPSHOT status indicates the commit holds the full
+contents of the table since no comparison against a previous version could be made (either it is the first usable
+version or the first usable version after a gap).  A DELTA status indicates the commit holds the differences against
+the previous adjacent usable version.  A GAP status indicates the table could not be verified for the version since
+one or more of the pages it relies on originated from an excluded frame and therefore the commit holds no rows.
+
+"""
+EVIDENCE_STATUS = Enum({"SNAPSHOT": "snapshot",
+                        "DELTA": "delta",
+                        "GAP": "gap"})
+
+"""
+
 The DATABASE_HEADER_VERSIONED_FIELDS covers all fields that may change from database header to database header
 throughout the write ahead log.  This may not be a definitive list of fields that can change.
 

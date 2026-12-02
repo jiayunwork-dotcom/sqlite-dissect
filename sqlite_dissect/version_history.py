@@ -4,6 +4,7 @@ from sqlite_dissect.carving.carver import SignatureCarver
 from sqlite_dissect.constants import BASE_VERSION_NUMBER
 from sqlite_dissect.constants import CELL_SOURCE
 from sqlite_dissect.constants import COMMIT_RECORD_BASE_VERSION_NUMBER
+from sqlite_dissect.constants import EVIDENCE_STATUS
 from sqlite_dissect.constants import LOGGER_NAME
 from sqlite_dissect.constants import MASTER_SCHEMA_ROW_TYPE
 from sqlite_dissect.constants import PAGE_TYPE
@@ -13,6 +14,7 @@ from sqlite_dissect.exception import WalFrameParsingError
 from sqlite_dissect.file.database.page import BTreePage
 from sqlite_dissect.file.database.utilities import aggregate_leaf_cells
 from sqlite_dissect.file.database.utilities import get_pages_from_b_tree_page
+from sqlite_dissect.file.schema.master import OrdinaryTableRow
 from sqlite_dissect.file.schema.master import VirtualTableRow
 from sqlite_dissect.file.wal.commit_record import WriteAheadLogCommitRecord
 from sqlite_dissect.file.version_parser import VersionParser
@@ -26,7 +28,9 @@ throughout all of the commit records in the write ahead log.
 
 This script holds the following object(s):
 VersionHistory(object)
-VersionHistoryParser(VersionParser) (with VersionHistoryParserIterator(object) as an inner class)
+VersionHistoryReview(object)
+VersionHistoryParser(VersionParser) (with VersionHistoryParserIterator(object) and
+ReviewVersionParserIterator(object) as inner classes)
 Commit(object)
 
 """
@@ -45,15 +49,45 @@ class VersionHistory(object):
     the final commit record, N, has the possibility of being half written and not committed depending if the
     committed page size is set in one of the frames in the commit record or not.
 
+    Review Mode:
+
+    When the excluded frames field is set with a collection of write ahead log frame indices (where the first frame
+    in the write ahead log is index 0), the version history is created in review mode.  In review mode the versions
+    are built exactly as they normally would be (the source files are not modified and the version numbers remain
+    the same) and a review context is computed at creation time and fixed for the lifetime of this object.  The
+    review context determines, for the base database version and every committed version, which ordinary rowid
+    tables (that exist in the main database with an unchanged structure and root page number across those versions)
+    rely on pages that originated from the excluded frames.  A table relying on an excluded frame for a version is
+    considered to have a gap for that version and its content cannot be verified for that version.
+
     """
 
-    def __init__(self, database, write_ahead_log=None):
+    def __init__(self, database, write_ahead_log=None, excluded_frames=None):
 
         logger = getLogger(LOGGER_NAME)
 
         # Set the database and write ahead log
         self._database = database
         self._write_ahead_log = write_ahead_log
+
+        """
+
+        Setup the review mode fields.  The excluded frames are validated and frozen at creation time so the review
+        cannot be altered afterwards.  When the excluded frames are not specified, the version history behaves as
+        it always has and no review context is set.
+
+        """
+
+        self.excluded_frames = None
+        self.review_context = None
+
+        if excluded_frames is not None:
+
+            number_of_frames = self._write_ahead_log.number_of_frames if self._write_ahead_log else 0
+            self.excluded_frames = VersionHistory._validate_excluded_frames(excluded_frames, number_of_frames)
+
+            log_message = "Creating version history in review mode with excluded frame indices: {}."
+            logger.info(log_message.format(sorted(self.excluded_frames)))
 
         """
 
@@ -195,6 +229,66 @@ class VersionHistory(object):
         # Set the number of versions
         self.number_of_versions = len(self.versions)
 
+        """
+
+        If the excluded frames were specified, the version history is in review mode.  Build the review context now
+        that all of the versions have been created and fix it on this version history along with a reference on each
+        version so the versions themselves can be checked against the review context when queried directly.  The
+        review does not modify the source files or the version numbers in any way.
+
+        """
+
+        if self.excluded_frames is not None:
+            self.review_context = VersionHistoryReview(self, self.excluded_frames)
+            for version in self.versions.values():
+                version.review_context = self.review_context
+
+    @staticmethod
+    def _validate_excluded_frames(excluded_frames, number_of_frames):
+
+        """
+
+        Validates the excluded frames specified for review mode.  The excluded frames must be a collection of write
+        ahead log frame indices where the first frame in the write ahead log is index 0.  Boolean values, non-integer
+        values, and frame indices that are out of the range of frames in the write ahead log result in a ValueError.
+
+        :param excluded_frames: collection  The collection of frame indices to exclude.
+        :param number_of_frames: int  The number of frames found in the write ahead log (0 if there is none).
+
+        :return: frozenset  The frozen set of excluded frame indices.
+
+        :raise: ValueError  If the excluded frames are not a collection of valid frame indices.
+
+        """
+
+        logger = getLogger(LOGGER_NAME)
+
+        try:
+            excluded_frame_indices = list(excluded_frames)
+        except TypeError:
+            log_message = "The excluded frames: {} of type: {} are not a collection of frame indices."
+            log_message = log_message.format(excluded_frames, type(excluded_frames))
+            logger.error(log_message)
+            raise ValueError(log_message)
+
+        for frame_index in excluded_frame_indices:
+
+            # Booleans are not valid frame indices even though they are a subclass of integers
+            if isinstance(frame_index, bool) or not isinstance(frame_index, int):
+                log_message = "The excluded frame index: {} of type: {} is not an integer frame index."
+                log_message = log_message.format(frame_index, type(frame_index))
+                logger.error(log_message)
+                raise ValueError(log_message)
+
+            if frame_index < 0 or frame_index >= number_of_frames:
+                log_message = "The excluded frame index: {} is out of the range of the {} frames found in the " \
+                              "write ahead log."
+                log_message = log_message.format(frame_index, number_of_frames)
+                logger.error(log_message)
+                raise ValueError(log_message)
+
+        return frozenset(excluded_frame_indices)
+
     def __repr__(self):
         return self.__str__()
 
@@ -208,6 +302,152 @@ class VersionHistory(object):
             for version in self.versions:
                 string += "\n" + padding + "Page:\n{}".format(version.stringify(padding + "\t"))
         return string
+
+
+class VersionHistoryReview(object):
+
+    """
+
+    This class holds the review mode context for a version history that was created with excluded write ahead log
+    frames.  The context is computed once when the version history is created and is fixed afterwards.
+
+    The scope of the review is the base database version (BASE_VERSION_NUMBER) and every committed version.  A
+    trailing version that was not committed is not in scope and cannot be queried in review mode.
+
+    Within those versions, the only tables in scope are ordinary rowid tables that exist in the main database and
+    whose structure (the master schema entry) and root page number remain unchanged across all of the in-scope
+    versions.  Any other table or master schema entry is out of scope.
+
+    For each in-scope table, the versions in which the table has a gap are recorded.  A table has a gap in a version
+    when any of the b-tree pages or row overflow pages the table relies on in that version originated from an
+    excluded frame.  Gaps are determined per table so that an excluded frame only affects the tables actually
+    relying on it and no other tables.  Pages are never substituted with older content to fill in a gap.
+
+    """
+
+    def __init__(self, version_history, excluded_frames):
+
+        logger = getLogger(LOGGER_NAME)
+
+        self.excluded_frames = excluded_frames
+
+        # The in-scope versions are the base database version and every committed version
+        in_scope_version_numbers = [BASE_VERSION_NUMBER]
+        for version_number in range(COMMIT_RECORD_BASE_VERSION_NUMBER, version_history.number_of_versions):
+            if version_history.versions[version_number].committed:
+                in_scope_version_numbers.append(version_number)
+        self.in_scope_version_numbers = tuple(in_scope_version_numbers)
+
+        self.in_scope_tables = self._get_in_scope_tables(version_history)
+
+        log_message = "Review mode in-scope version numbers: {} and in-scope tables: {}."
+        logger.debug(log_message.format(self.in_scope_version_numbers, self.in_scope_tables))
+
+        self.table_gaps = self._get_table_gaps(version_history)
+
+        for table_name, gap_version_numbers in self.table_gaps.items():
+            if gap_version_numbers:
+                log_message = "Table: {} has gaps in version numbers: {} due to excluded frame indices: {}."
+                logger.info(log_message.format(table_name, sorted(gap_version_numbers),
+                                               sorted(self.excluded_frames)))
+
+    def _get_in_scope_tables(self, version_history):
+
+        """
+
+        Determine the in-scope tables.  These are the ordinary rowid tables found in the master schema of the main
+        database (the base version) whose master schema entry (identified by the master schema entry md5 hash
+        identifier which covers the structure of the entry) and root page number are unchanged across all of the
+        in-scope versions.
+
+        """
+
+        in_scope_tables = {}
+
+        base_version = version_history.versions[BASE_VERSION_NUMBER]
+        for master_schema_entry in base_version.master_schema.master_schema_entries:
+
+            # Only ordinary rowid tables are in scope
+            if master_schema_entry.row_type != MASTER_SCHEMA_ROW_TYPE.TABLE:
+                continue
+            if not isinstance(master_schema_entry, OrdinaryTableRow) or master_schema_entry.without_row_id:
+                continue
+
+            root_page_number = master_schema_entry.root_page_number
+
+            # Make sure the structure and root page number are unchanged across all of the in-scope versions
+            in_scope = True
+            for version_number in self.in_scope_version_numbers[1:]:
+
+                version = version_history.versions[version_number]
+                if version.master_schema_modified:
+                    master_schema = version.master_schema
+                else:
+                    master_schema = version.last_master_schema
+
+                entries = dict(map(lambda entry: [entry.md5_hash_identifier, entry],
+                                   master_schema.master_schema_entries))
+                matching_entry = entries.get(master_schema_entry.md5_hash_identifier)
+
+                if not matching_entry or matching_entry.root_page_number != root_page_number:
+                    in_scope = False
+                    break
+
+            if in_scope:
+                in_scope_tables[master_schema_entry.name] = root_page_number
+
+        return in_scope_tables
+
+    def _get_table_gaps(self, version_history):
+
+        """
+
+        Determine the gap versions for every in-scope table.  For each in-scope version, the b-tree pages and row
+        overflow pages the table relies on are collected and the version (and therefore the frame) each page
+        originated from is checked against the excluded frames.  If any page originated from an excluded frame,
+        the table has a gap for that version.
+
+        """
+
+        table_gaps = {}
+
+        for table_name, root_page_number in self.in_scope_tables.items():
+
+            gap_version_numbers = set()
+
+            for version_number in self.in_scope_version_numbers:
+
+                version = version_history.versions[version_number]
+
+                # Get the b-tree pages and row overflow pages the table relies on in this version
+                root_page = version.get_b_tree_root_page(root_page_number)
+                pages = get_pages_from_b_tree_page(root_page)
+
+                for page in pages:
+
+                    page_version_number = version.page_version_index[page.number]
+
+                    # Pages sourced from the base database version do not come from any write ahead log frame
+                    if page_version_number == BASE_VERSION_NUMBER:
+                        continue
+
+                    frame = version_history.versions[page_version_number].frames[page.number]
+                    if frame.frame_index in self.excluded_frames:
+                        gap_version_numbers.add(version_number)
+                        break
+
+            table_gaps[table_name] = frozenset(gap_version_numbers)
+
+        return table_gaps
+
+    def is_version_in_scope(self, version_number):
+        return version_number in self.in_scope_version_numbers
+
+    def is_table_in_scope(self, table_name):
+        return table_name in self.in_scope_tables
+
+    def table_has_gap(self, table_name, version_number):
+        return version_number in self.table_gaps.get(table_name, ())
 
 
 class VersionHistoryParser(VersionParser):
@@ -251,6 +491,27 @@ class VersionHistoryParser(VersionParser):
         logger = getLogger(LOGGER_NAME)
 
         self._versions = version_history.versions
+
+        # Set the review context if the version history was created in review mode
+        self._review_context = version_history.review_context
+
+        if self._review_context is not None:
+
+            if signature:
+                log_message = "A signature cannot be specified for the version history parser for master schema " \
+                              "entry with name: {} when the version history is in review mode.  Signatures are " \
+                              "not supported in review mode."
+                log_message = log_message.format(self.name)
+                logger.error(log_message)
+                raise ValueError(log_message)
+
+            if carve_freelist_pages:
+                log_message = "Carving freelist pages cannot be specified for the version history parser for " \
+                              "master schema entry with name: {} when the version history is in review mode.  " \
+                              "Carving freelist pages is not supported in review mode."
+                log_message = log_message.format(self.name)
+                logger.error(log_message)
+                raise ValueError(log_message)
 
         log_message = "Creating version history parser for master schema entry with name: {} table name: {} " \
                       "row type: {} and sql: {} for version number: {} and ending version number: {}."
@@ -300,6 +561,29 @@ class VersionHistoryParser(VersionParser):
             raise ValueError(log_message)
 
     def __iter__(self):
+        if self._review_context is not None:
+
+            """
+
+            In review mode only the in-scope tables can be iterated.  Any other table or master schema entry is
+            out of the review scope and results in a ValueError.
+
+            """
+
+            if not self._review_context.is_table_in_scope(self.name):
+                log_message = "The master schema entry with name: {} table name: {} row type: {} and sql: {} is " \
+                              "not in the review scope.  Only ordinary rowid tables found in the main database " \
+                              "with an unchanged structure and root page number across the base and committed " \
+                              "versions can be iterated in review mode."
+                log_message = log_message.format(self.name, self.table_name, self.row_type, self.sql)
+                getLogger(LOGGER_NAME).error(log_message)
+                raise ValueError(log_message)
+
+            return self.ReviewVersionParserIterator(self.name, self._versions, self.page_type,
+                                                    self._review_context.in_scope_version_numbers,
+                                                    self.root_page_number_version_index,
+                                                    self._review_context.table_gaps[self.name])
+
         if self.row_type not in [MASTER_SCHEMA_ROW_TYPE.TABLE, MASTER_SCHEMA_ROW_TYPE.INDEX]:
             # Return an empty iterator
             return iter([])
@@ -728,6 +1012,194 @@ class VersionHistoryParser(VersionParser):
             else:
                 raise StopIteration()
 
+    class ReviewVersionParserIterator(object):
+
+        """
+
+        This iterator is used when the version history is in review mode (created with excluded write ahead log
+        frames).  It iterates over the in-scope versions (the base database version and every committed version)
+        for an in-scope table and produces a Commit for every one of those versions.
+
+        Each commit produced holds an evidence status of one of the following:
+
+        snapshot:  The commit holds the full contents of the table in the added cells.  This is used for the first
+                   usable version as well as the first usable version after a gap since there is no adjacent
+                   verified version to compare against.
+
+        delta:     The commit holds the differences of the table against the previous adjacent usable version.
+                   A commit is produced even when no changes were found between the two versions.
+
+        gap:       The table could not be verified for the version since one or more of the pages it relies on
+                   originated from an excluded frame.  The commit holds no rows and no comparison is made across
+                   the gap.
+
+        A new iterator is created every time the version history parser is iterated so re-iterating the parser or
+        iterating multiple iterators of the same parser in an interleaved fashion produces the same results.
+
+        """
+
+        def __init__(self, name, versions, page_type, in_scope_version_numbers, root_page_number_version_index,
+                     gap_version_numbers):
+            self._name = name
+            self._versions = versions
+            self._page_type = page_type
+            self._in_scope_version_numbers = in_scope_version_numbers
+            self._root_page_number_version_index = root_page_number_version_index
+            self._gap_version_numbers = gap_version_numbers
+
+            # Initialize the current cells
+            self._current_cells = {}
+
+            # Initialize the current b-tree page numbers
+            self._current_b_tree_page_numbers = []
+
+            # The first usable version is always a snapshot along with the first usable version after a gap
+            self._snapshot_required = True
+
+            self._current_position = 0
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            return self.next()
+
+        def next(self):
+
+            if self._current_position >= len(self._in_scope_version_numbers):
+                raise StopIteration()
+
+            version_number = self._in_scope_version_numbers[self._current_position]
+            self._current_position += 1
+
+            version = self._versions[version_number]
+            root_page_number = self._root_page_number_version_index[version_number]
+
+            # Create the commit object
+            commit = Commit(self._name, version.file_type, version_number, version.database_text_encoding,
+                            self._page_type, root_page_number, self._current_b_tree_page_numbers)
+
+            """
+
+            A version with a gap produces a commit with no rows and the comparison state is reset since no
+            comparison can be made across a gap.  The next usable version will be a snapshot.
+
+            """
+
+            if version_number in self._gap_version_numbers:
+                commit.evidence_status = EVIDENCE_STATUS.GAP
+                self._current_cells = {}
+                self._current_b_tree_page_numbers = []
+                self._snapshot_required = True
+                return commit
+
+            if self._page_type != PAGE_TYPE.B_TREE_TABLE_LEAF:
+                log_message = "Invalid page type: {} found for version: {} in review mode.  Only ordinary rowid " \
+                              "tables with page type: {} are supported in review mode."
+                log_message = log_message.format(self._page_type, version_number, PAGE_TYPE.B_TREE_TABLE_LEAF)
+                getLogger(LOGGER_NAME).error(log_message)
+                raise VersionParsingError(log_message)
+
+            # Get the root page and b-tree page numbers for this version
+            root_page = version.get_b_tree_root_page(root_page_number)
+            b_tree_pages = get_pages_from_b_tree_page(root_page)
+            self._current_b_tree_page_numbers = [b_tree_page.number for b_tree_page in b_tree_pages]
+
+            # Update the b-tree page numbers in the commit record
+            commit.b_tree_page_numbers = self._current_b_tree_page_numbers
+
+            updated_b_tree_page_numbers = [page_number for page_number in self._current_b_tree_page_numbers
+                                           if page_number in version.updated_b_tree_page_numbers]
+
+            # Set the updated b-tree page numbers in the commit object
+            commit.updated_b_tree_page_numbers = updated_b_tree_page_numbers
+
+            # Aggregate the cells together (see the note in VersionParserIterator on the total and cells returned)
+            total, cells = aggregate_leaf_cells(root_page)
+
+            if total != len(cells):
+                log_message = "The total aggregated leaf cells: {} does not match the length of the cells parsed: " \
+                              "{} for version: {} of page type: {} in review mode over b-tree page numbers: {} " \
+                              "with updated b-tree pages: {}."
+                log_message = log_message.format(total, len(cells), version_number, self._page_type,
+                                                 self._current_b_tree_page_numbers, updated_b_tree_page_numbers)
+                getLogger(LOGGER_NAME).error(log_message)
+                raise VersionParsingError(log_message)
+
+            if self._snapshot_required:
+
+                """
+
+                The first usable version and the first usable version after a gap are snapshots and hold the full
+                contents of the table in the added cells.
+
+                """
+
+                commit.evidence_status = EVIDENCE_STATUS.SNAPSHOT
+                commit.added_cells = dict.copy(cells)
+                self._snapshot_required = False
+
+            else:
+
+                """
+
+                Adjacent usable versions are compared against each other and the differences are recorded.  A
+                commit is produced even when no changes were found between the two versions.
+
+                """
+
+                commit.evidence_status = EVIDENCE_STATUS.DELTA
+
+                # Copy the newly found cells to a new dictionary
+                added_cells = dict.copy(cells)
+
+                # Initialize the deleted cells
+                deleted_cells = {}
+
+                # Iterate through the current cells
+                for current_cell_md5, current_cell in self._current_cells.items():
+
+                    # Remove the cell from the added cells if it was already pre-existing
+                    if current_cell_md5 in added_cells:
+                        del added_cells[current_cell_md5]
+
+                    # The cell was in the previously current cells but now deleted
+                    else:
+                        deleted_cells[current_cell_md5] = current_cell
+
+                # Organize a added cells dictionary keyed off of row id
+                added_cells_by_row_id = {added_cell.row_id: added_cell for added_cell in added_cells.values()}
+
+                # Get the row ids of the cells that were updated by checking against the deleted cells
+                updated_cell_row_ids = [deleted_cell.row_id for deleted_cell in deleted_cells.values()
+                                        if deleted_cell.row_id in added_cells_by_row_id]
+
+                # Get the cells that might possibly have been updated by comparing the row ids
+                updated_cells = {updated_cell.md5_hex_digest: updated_cell
+                                 for updated_cell in added_cells.values()
+                                 if updated_cell.row_id in updated_cell_row_ids}
+
+                # Update the deleted cells to remove any possibly updated cells just determined
+                deleted_cells = {deleted_cell.md5_hex_digest: deleted_cell
+                                 for deleted_cell in deleted_cells.values()
+                                 if deleted_cell.row_id not in updated_cell_row_ids}
+
+                # Before we can set the added cells, we need to remove the updated cells detected above
+                added_cells = {added_cell.md5_hex_digest: added_cell
+                               for added_cell in added_cells.values()
+                               if added_cell.md5_hex_digest not in updated_cells}
+
+                # Set the added, updated, and deleted cells
+                commit.added_cells = added_cells
+                commit.updated_cells = updated_cells
+                commit.deleted_cells = deleted_cells
+
+            # Set the current cells to this versions cells for future version iterations to compare against
+            self._current_cells = cells
+
+            # Return the commit object
+            return commit
+
 
 class Commit(object):
 
@@ -774,6 +1246,16 @@ class Commit(object):
         self.updated_cells = {}
         self.carved_cells = {}
 
+        """
+
+        The evidence status is only set for commits produced in review mode (where the version history was created
+        with excluded write ahead log frames) and holds one of the EVIDENCE_STATUS values.  It remains None for
+        commits produced outside of review mode.
+
+        """
+
+        self.evidence_status = None
+
     def __repr__(self):
         return self.__str__()
 
@@ -799,6 +1281,8 @@ class Commit(object):
                                self.updated_b_tree_page_numbers,
                                self.freelist_pages_carved,
                                self.updated_freelist_page_numbers)
+        if self.evidence_status is not None:
+            string += padding + "Evidence Status: {}\n".format(self.evidence_status)
         if print_cells:
             for added_cell in self.added_cells.values():
                 string += "\n" + padding + "Added Cell:\n{}".format(added_cell.stringify(padding + "\t"))
