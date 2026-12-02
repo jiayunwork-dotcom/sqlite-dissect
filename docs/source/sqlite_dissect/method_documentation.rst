@@ -14,6 +14,16 @@ sqlite_dissect
 .. automodule:: sqlite_dissect
     :members:
 
+sqlite_dissect.evidence_lock
++++++++++++++++++++++++++++++
+
+Evidence-lock mode for the command line: strict manifest validation, streaming SHA-256 verification of the
+explicitly named database and WAL, byte-pinned private staging copies for parsing, and atomic CSV +
+``case.json`` delivery to a fresh output directory.
+
+.. automodule:: sqlite_dissect.evidence_lock
+    :members:
+
 sqlite_dissect.carving
 ++++++++++++++++++++++++++++
 

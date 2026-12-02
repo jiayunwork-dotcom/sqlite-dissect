@@ -3,6 +3,7 @@ This class holds the objects used for exporting information regarding SQLite car
 Information about the CASE Cyber Ontology can be found at: https://caseontology.org/
 """
 
+import copy
 import hashlib
 import json
 import uuid
@@ -60,6 +61,12 @@ class CaseExporter(object):
         self.logger = logger
         self.configuration_guid = ("kb:configuration-" + str(uuid.uuid4()))
 
+        # The class-level ``case`` dict is the initial CASE template.  Give each exporter its own deep copy
+        # of the graph and its own result GUID list so multiple runs in the same process (for example tests or
+        # an embedded API caller) do not accumulate nodes from unrelated reports into a single case.json.
+        self.case = copy.deepcopy(CaseExporter.case)
+        self.result_guids = []
+
     def register_options(self, options):
         """
         Adds the command line options provided as the configuration values provided and outputting them in the schema
@@ -93,116 +100,132 @@ class CaseExporter(object):
         # Add the configuration object to the in progress CASE object
         self.case['@graph'].append(configuration)
 
-    def add_observable_file(self, filepath, filetype=None):
+    def _build_hash_facet_entries(self, hashes):
+        """
+        Build the uco-observable hash facet entries for a mapping of HashName vocabulary values
+        (``MD5``, ``SHA1``, ``SHA256``, ``SHA512``) to lowercase or uppercase hex digest strings.
+        """
+        hash_entries = []
+        for hash_method, hash_value in (
+            ("MD5", hashes.get("MD5")),
+            ("SHA1", hashes.get("SHA1")),
+            ("SHA256", hashes.get("SHA256")),
+            ("SHA512", hashes.get("SHA512")),
+        ):
+            if hash_value is None:
+                continue
+            hash_entries.append({
+                "@id": ("kb:" + hash_method.lower() + "-hash-" + str(uuid.uuid4())),
+                "@type": "uco-types:Hash",
+                "uco-types:hashMethod": {
+                    "@type": "uco-vocabulary:HashNameVocab",
+                    "@value": hash_method
+                },
+                "uco-types:hashValue": {
+                    "@type": "xsd:hexBinary",
+                    "@value": hash_value
+                }
+            })
+        return hash_entries
+
+    def add_observable_file(self, filepath, filetype=None, recorded_filepath=None, verified_metadata=None):
         """
         Adds the file specified in the provided filepath as an ObservableObject in the CASE export. This method handles
         calculation of filesize, extension, MD5 hash, SHA1 hash, and other metadata expected in the Observable TTL spec.
 
         Ontology source: https://github.com/ucoProject/UCO/blob/master/uco-observable/observable.ttl.
+
+        :param filepath: the path to the file whose bytes are described (and hashed/sized unless
+            ``verified_metadata`` is supplied).
+        :param filetype: optional observable file type used in the generated ``@id`` prefix.
+        :param recorded_filepath: optional absolute path to record as ``uco-observable:filePath`` (and from which
+            the file name and extension are derived).  Defaults to the absolute path of ``filepath``.  This is used
+            by evidence-lock mode where the parsed/hashed bytes live in a private staging copy but the original
+            command-line path must be recorded.
+        :param verified_metadata: optional mapping with pre-computed ``size``, ``hashes``
+            (``{"MD5": ..., "SHA1": ..., "SHA256": ..., "SHA512": ...}``) and optional ``ctime``/``mtime``/
+            ``atime`` epoch values for the verified bytes.  When provided, the filesystem is not re-read for size,
+            hashes or times so the CASE metadata always corresponds to the bytes actually parsed.
         """
-        if path.exists(filepath) and path.isfile(filepath):
+        if verified_metadata is not None:
+            record_path = path.abspath(recorded_filepath if recorded_filepath is not None else filepath)
+            file_size = verified_metadata["size"]
+            file_hashes = verified_metadata["hashes"]
+            ctime = verified_metadata.get("ctime")
+            mtime = verified_metadata.get("mtime")
+            atime = verified_metadata.get("atime")
+            if ctime is None:
+                ctime = path.getctime(filepath)
+            if mtime is None:
+                mtime = path.getmtime(filepath)
+            if atime is None:
+                atime = path.getatime(filepath)
+        elif path.exists(filepath) and path.isfile(filepath):
             # Get the full path we need for reference
-            filepath = path.abspath(filepath)
-
-            # Since the extension may take some additional logic checks, compute it out of the main JSON block
-            extension = path.splitext(filepath)[1]
-            if len(extension) > 0:
-                extension = extension[1:]
-
-            # Generate the UUID which will be returned as a reference
-            if filetype is None:
-                guid = ("kb:" + str(uuid.uuid4()))
-            else:
-                guid = ("kb:" + filetype + "-" + str(uuid.uuid4()))
+            record_path = path.abspath(recorded_filepath) if recorded_filepath else path.abspath(filepath)
 
             # Parse the file and get the attributes we need
-            self.case['@graph'].append({
-                "@id": guid,
-                "@type": "uco-observable:File",
-                "uco-observable:hasChanged": False,
-                "uco-core:hasFacet": [
-                    {
-                        "@id": ("kb:file-facet-" + str(uuid.uuid4())),
-                        "@type": "uco-observable:FileFacet",
-                        "uco-observable:observableCreatedTime": {
-                            "@type": "xsd:dateTime",
-                            "@value": datetime.fromtimestamp(path.getctime(filepath)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                        },
-                        "uco-observable:modifiedTime": {
-                            "@type": "xsd:dateTime",
-                            "@value": datetime.fromtimestamp(path.getmtime(filepath)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                        },
-                        "uco-observable:accessedTime": {
-                            "@type": "xsd:dateTime",
-                            "@value": datetime.fromtimestamp(path.getatime(filepath)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-                        },
-                        "uco-observable:extension": extension,
-                        "uco-observable:fileName": path.basename(filepath),
-                        "uco-observable:filePath": filepath,
-                        "uco-observable:isDirectory": False,
-                        "uco-observable:sizeInBytes": path.getsize(filepath)
-                    },
-                    {
-                        "@id": ("kb:content-data-facet-" + str(uuid.uuid4())),
-                        "@type": "uco-observable:ContentDataFacet",
-                        "uco-observable:hash": [
-                            {
-                                "@id": ("kb:md5-hash-" + str(uuid.uuid4())),
-                                "@type": "uco-types:Hash",
-                                "uco-types:hashMethod": {
-                                    "@type": "uco-vocabulary:HashNameVocab",
-                                    "@value": "MD5"
-                                },
-                                "uco-types:hashValue": {
-                                    "@type": "xsd:hexBinary",
-                                    "@value": hash_file(filepath, hashlib.md5())
-                                }
-                            },
-                            {
-                                "@id": ("kb:sha1-hash-" + str(uuid.uuid4())),
-                                "@type": "uco-types:Hash",
-                                "uco-types:hashMethod": {
-                                    "@type": "uco-vocabulary:HashNameVocab",
-                                    "@value": "SHA1"
-                                },
-                                "uco-types:hashValue": {
-                                    "@type": "xsd:hexBinary",
-                                    "@value": hash_file(filepath, hashlib.sha1())
-                                }
-                            },
-                            {
-                                "@id": ("kb:sha256-hash-" + str(uuid.uuid4())),
-                                "@type": "uco-types:Hash",
-                                "uco-types:hashMethod": {
-                                    "@type": "uco-vocabulary:HashNameVocab",
-                                    "@value": "SHA256"
-                                },
-                                "uco-types:hashValue": {
-                                    "@type": "xsd:hexBinary",
-                                    "@value": hash_file(filepath, hashlib.sha256())
-                                }
-                            },
-                            {
-                                "@id": ("kb:sha512-hash-" + str(uuid.uuid4())),
-                                "@type": "uco-types:Hash",
-                                "uco-types:hashMethod": {
-                                    "@type": "uco-vocabulary:HashNameVocab",
-                                    "@value": "SHA512"
-                                },
-                                "uco-types:hashValue": {
-                                    "@type": "xsd:hexBinary",
-                                    "@value": hash_file(filepath, hashlib.sha512())
-                                }
-                            }
-                        ]
-                    }
-                ]
-            })
-
-            return guid
+            file_size = path.getsize(filepath)
+            file_hashes = {
+                "MD5": hash_file(filepath, hashlib.md5()),
+                "SHA1": hash_file(filepath, hashlib.sha1()),
+                "SHA256": hash_file(filepath, hashlib.sha256()),
+                "SHA512": hash_file(filepath, hashlib.sha512()),
+            }
+            ctime = path.getctime(filepath)
+            mtime = path.getmtime(filepath)
+            atime = path.getatime(filepath)
         else:
             self.logger.critical('Attempting to add invalid filepath to CASE Observable export: {}'.format(filepath))
             return None
+
+        # Since the extension may take some additional logic checks, compute it out of the main JSON block
+        extension = path.splitext(record_path)[1]
+        if len(extension) > 0:
+            extension = extension[1:]
+
+        # Generate the UUID which will be returned as a reference
+        if filetype is None:
+            guid = ("kb:" + str(uuid.uuid4()))
+        else:
+            guid = ("kb:" + filetype + "-" + str(uuid.uuid4()))
+
+        # Parse the file and get the attributes we need
+        self.case['@graph'].append({
+            "@id": guid,
+            "@type": "uco-observable:File",
+            "uco-observable:hasChanged": False,
+            "uco-core:hasFacet": [
+                {
+                    "@id": ("kb:file-facet-" + str(uuid.uuid4())),
+                    "@type": "uco-observable:FileFacet",
+                    "uco-observable:observableCreatedTime": {
+                        "@type": "xsd:dateTime",
+                        "@value": datetime.fromtimestamp(ctime).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    },
+                    "uco-observable:modifiedTime": {
+                        "@type": "xsd:dateTime",
+                        "@value": datetime.fromtimestamp(mtime).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    },
+                    "uco-observable:accessedTime": {
+                        "@type": "xsd:dateTime",
+                        "@value": datetime.fromtimestamp(atime).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                    },
+                    "uco-observable:extension": extension,
+                    "uco-observable:fileName": path.basename(record_path),
+                    "uco-observable:filePath": record_path,
+                    "uco-observable:isDirectory": False,
+                    "uco-observable:sizeInBytes": file_size
+                },
+                {
+                    "@id": ("kb:content-data-facet-" + str(uuid.uuid4())),
+                    "@type": "uco-observable:ContentDataFacet",
+                    "uco-observable:hash": self._build_hash_facet_entries(file_hashes)
+                }
+            ]
+        })
+
+        return guid
 
     def link_observable_relationship(self, source_guid: str, target_guid: str, relationship: str) -> None:
         self.case['@graph'].append({

@@ -52,6 +52,13 @@ def main(arguments, sqlite_file_path: str, export_sub_paths=False):
         SQLite file being processed.
     """
 
+    # Evidence-lock mode is a separate, verified delivery path (explicit DB + WAL, manifest digest pinning and
+    # atomic CSV + case.json publication).  It is also reachable programmatically through main(...) by callers
+    # that build an arguments object containing the evidence_lock option.
+    if getattr(arguments, "evidence_lock", None):
+        from sqlite_dissect.evidence_lock import run_evidence_locked
+        return run_evidence_locked(arguments, sqlite_file_path)
+
     # set program output type to UTF-8
     if 'pytest' not in sys.modules:
         sys.stdout.reconfigure(encoding='utf-8', errors='namereplace')
@@ -777,6 +784,24 @@ def carve_rollback_journal(output_directory, rollback_journal_file, rollback_jou
 def cli():
     # Determine if a directory has been passed instead of a file, in which case, find all
     args = parse_args()
+
+    # Evidence-lock mode: explicit verified DB + WAL pair with manifest-backed integrity and atomic
+    # CSV + case.json delivery.  All expected and unexpected failures in this mode are reported on
+    # stderr and terminate with exit code 2 without leaving a partial report (the runner stages all
+    # artifacts and only publishes OUT after a fully successful run).
+    if getattr(args, "evidence_lock", None):
+        from sqlite_dissect.evidence_lock import EvidenceLockError, run_evidence_locked
+        try:
+            run_evidence_locked(args)
+        except EvidenceLockError as error:
+            print("sqlite_dissect: evidence-lock error: {}".format(error), file=sys.stderr)
+            sys.exit(2)
+        except Exception as error:
+            print("sqlite_dissect: evidence-lock failed with {}: {}".format(type(error).__name__, error),
+                  file=sys.stderr)
+            sys.exit(2)
+        return
+
     if args.sqlite_path is not None:
         sqlite_files = get_sqlite_files(abspath(args.sqlite_path))
         # Ensure there is at least one SQLite file

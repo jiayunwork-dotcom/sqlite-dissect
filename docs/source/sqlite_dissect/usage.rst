@@ -6,7 +6,7 @@ Usage
     sqlite_dissect [-h] [-v] [-d OUTPUT_DIRECTORY] [-p FILE_PREFIX]
                [-e EXPORT_TYPE] [-n | -w WAL | -j ROLLBACK_JOURNAL] [-r | EXEMPTED_TABLES]
                [-s | -t] [-g] [-c] [-f] [-k] [-l LOG_LEVEL] [-i LOG_FILE] [--warnings]
-               SQLITE_FILE
+               [--evidence-lock MANIFEST] SQLITE_FILE
 
 Basic CLI Usage
 +++++++++++++++++++
@@ -86,6 +86,9 @@ All Optional CLI Arguments
     * - --warnings
       -
       - enable runtime warnings
+    * - --evidence-lock MANIFEST
+      -
+      - evidence-lock mode: before parsing, verify the complete SHA-256 digests of the explicitly specified SQLITE_PATH main database and --wal WAL against a UTF-8 JSON manifest containing exactly database_sha256 and wal_sha256, each a 64-character lowercase hex string. Only the named local regular files are used and companion files are never auto-discovered. CSV and case.json are staged and published together to --directory OUT; invalid manifest, unopenable file, digest mismatch, parse/export error or an existing OUT exits with code 2 and leaves no report. Omitting the option keeps the existing behavior.
 
 Command Line Configuration
 +++++++++++++++++++++++++++
@@ -153,6 +156,32 @@ Parse a SQLite database file along with a specified rollback journal file and se
             -e csv \
             --carve \
             -j [ROLLBACK_JOURNAL]
+
+Deliver a CSV export together with a CASE report backed by a manifest-pinned database/WAL byte pair
+(evidence-lock mode).  The manifest is a UTF-8 JSON object containing exactly ``database_sha256`` and
+``wal_sha256``, each appearing once and holding the complete 64-character lowercase hexadecimal SHA-256
+digest of the corresponding file.  The repository ships a ready-made manifest for the
+``version_history_test.sqlite`` fixture pair at
+``sqlite_dissect/tests/test_files/version_history_test.evidence-lock.json``.
+
+.. code-block:: shell
+
+    sqlite_dissect sqlite_dissect/tests/test_files/version_history_test.sqlite \
+            --wal sqlite_dissect/tests/test_files/version_history_test.sqlite-wal \
+            -e csv case \
+            -d /tmp/version_history_evidence_out \
+            --evidence-lock sqlite_dissect/tests/test_files/version_history_test.evidence-lock.json
+
+In this mode only the explicitly specified local regular main database and WAL are accepted and companion
+files are never auto-discovered.  Both complete file digests are streamed in chunks and verified against the
+manifest before parsing; the verified bytes are pinned in a private staging copy that the parser uses, so a
+successful run always produces its CSV rows from the exact manifest-matching byte pair even if a path is
+swapped or an input is overwritten in place during the run.  The inputs are not modified.  ``case.json``
+records the original absolute source paths while its sizes and MD5/SHA1/SHA256/SHA512 digests correspond to
+the verified bytes actually parsed.  The CSV files and ``case.json`` are published together to ``OUT``, which
+must not already exist; every failure class exits with code 2 and leaves no report, and two concurrent
+deliveries to the same new ``OUT`` have at most one success.  Omitting ``--evidence-lock`` preserves the
+original behavior.
 
 File-Based Configuration
 ++++++++++++++++++++++++++

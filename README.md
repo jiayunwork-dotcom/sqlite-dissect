@@ -8,7 +8,7 @@
     sqlite_dissect [-h] [-v] [-d OUTPUT_DIRECTORY] [-p FILE_PREFIX] [-e EXPORT_TYPE]
                    [-n | -w WAL | -j ROLLBACK_JOURNAL] [-r EXEMPTED_TABLES | -b TABLES_TO_CARVE]
                    [-s | -t] [-g] [-c] [-f] [-k] [-l LOG_LEVEL] [-i LOG_FILE] [--warnings]
-                   [--header] [--config CONFIG_FILE] SQLITE_PATH
+                   [--header] [--config CONFIG_FILE] [--evidence-lock MANIFEST] SQLITE_PATH
 
 SQLite Dissect is a SQLite parser with recovery abilities over SQLite databases
 and their accompanying journal files. If no options are set other than the file
@@ -51,6 +51,7 @@ will not be done by default.  Please see the options below to enable carving.
 | --warnings                       |              | enable runtime warnings                                                                                                                                                               |
  | --header                         |              | enable header info printing                                                                                                                                                           |
  | --config FILE                         |              | file containing configuration values for the execution of SQLite Dissect                                                                                                                                                            |
+| --evidence-lock MANIFEST              |              | evidence-lock mode: before parsing, verify the complete SHA-256 digests of the explicitly specified `SQLITE_PATH` main database and `--wal` WAL against a UTF-8 JSON manifest containing exactly `database_sha256` and `wal_sha256`, each a 64-character lowercase hex string. Only the named local regular files are used and companion files are never auto-discovered. CSV and `case.json` are staged and published together to `-d OUT`; an invalid manifest, unopenable file, digest mismatch, parse/export error or an existing `OUT` exits with code 2 and leaves no report. Omitting the option keeps the existing behavior. |
 
 ### Command Line Usage:
 
@@ -100,6 +101,55 @@ sqlite_dissect [SQLITE_PATH] -d [OUTPUT_DIRECTORY] -e xlsx --schema-history --ca
 ```shell
 sqlite_dissect [SQLITE_PATH] -d [OUTPUT_DIRECTORY] -e csv --carve -j [ROLLBACK_JOURNAL]
 ```
+
+8. Deliver a CSV export together with a CASE report that is backed by a manifest-pinned database/WAL byte pair
+   (evidence-lock mode).  The manifest is a UTF-8 JSON object containing exactly `database_sha256` and
+   `wal_sha256`, each appearing once and holding the complete 64-character lowercase hexadecimal SHA-256 digest
+   of the corresponding file:
+
+```shell
+sha256sum sqlite_dissect/tests/test_files/version_history_test.sqlite \
+          sqlite_dissect/tests/test_files/version_history_test.sqlite-wal
+```
+
+```json
+{
+    "database_sha256": "a82aa11d0377e16ee14b7f7dab91c1570c239b5b5b6a6942fbb7e27326ca261a",
+    "wal_sha256": "99b4f1a1e2f6b5c304b7e10c7fd4083b2ddbbcff657c2c5610d7de688f5c1c85"
+}
+```
+
+A ready-made manifest for these repository fixtures is shipped at
+`sqlite_dissect/tests/test_files/version_history_test.evidence-lock.json`.  Using the repository's
+`version_history_test.sqlite` and its companion `version_history_test.sqlite-wal`, the verified command is:
+
+```shell
+sqlite_dissect sqlite_dissect/tests/test_files/version_history_test.sqlite \
+    --wal sqlite_dissect/tests/test_files/version_history_test.sqlite-wal \
+    -e csv case \
+    -d /tmp/version_history_evidence_out \
+    --evidence-lock sqlite_dissect/tests/test_files/version_history_test.evidence-lock.json
+```
+
+The equivalent command when running from the source tree without installing the console script is
+`python main.py ...` with the same arguments.  In evidence-lock mode:
+
+* Only the explicitly specified local regular main database (`SQLITE_PATH`) and WAL (`--wal`) are accepted;
+  the `-wal` and `-journal` companion files are never searched for or auto-discovered.
+* Both original files are fully digested with streaming, chunked reads (a whole file is never loaded into
+  memory) and compared against the manifest **before parsing**.  The verified chunks are simultaneously
+  copied into a private staging directory, and the parser reads those pinned bytes; on a successful run the
+  CSV rows therefore always come from the exact byte pair that matched the manifest, even if the working path
+  is later swapped or an input is overwritten in place during the run.  The inputs are never modified.
+* `case.json` still records the original absolute paths of the database and WAL, while the file sizes and the
+  MD5/SHA1/SHA256/SHA512 digests recorded for them correspond to the verified bytes actually parsed (the
+  recorded SHA256 values equal the manifest values).
+* The CSV file(s) and `case.json` are generated in a private staging area and published together to `OUT`;
+  `OUT` must not already exist.  An illegal manifest, an unopenable file, a digest mismatch, a parsing or
+  export error, or an existing `OUT` all terminate with exit code `2` and leave no report from that run.  Two
+  commands delivering simultaneously to the same new `OUT` have at most one successful delivery.
+* Omitting `--evidence-lock` leaves the original command behavior (including companion-file discovery)
+  unchanged.
 
 ##### Configuration Files
 SQLite Dissect can optionally be configured with configuration files that are provided using the CLI argument `--config`

@@ -495,4 +495,16 @@ def parse_args(args=None):
                         default=False,
                         help="Print header information")
 
+    parser.add_argument("--evidence-lock",
+                        metavar="MANIFEST",
+                        default=None,
+                        env_var="SQLD_EVIDENCE_LOCK",
+                        help="evidence-lock mode: before parsing, verify the complete SHA-256 digests of the "
+                             "explicitly specified SQLITE_PATH main database and --wal WAL against the UTF-8 JSON "
+                             "MANIFEST (which must contain exactly database_sha256 and wal_sha256, each a 64 "
+                             "character lowercase hex string). Only the named local regular files are used and no "
+                             "companion files are auto-discovered. CSV and case.json are delivered together to "
+                             "--directory only after verification and a successful run; any failure exits with code 2 "
+                             "and leaves no report. When omitted the existing behavior is unchanged.")
+
     return parser.parse_args(args)
